@@ -17,6 +17,7 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 #include <algorithm>
 #include <iostream>
 
@@ -292,15 +293,10 @@ static bool parse_xref_table_at(pt_context *ctx, pt_state *st, long table_offset
     if (!tok.next(t)) return false;
 
     // First token must be "xref"
-    if (t != "xref") {
-        if (t.find("xref") != std::string::npos) {
-            // "xref" had no leading whitespace or was fused
-        } else {
-            return false;
-        }
-    }
+    if (t != "xref") return false;
 
-    // Process subsections until "trailer"
+    bool saw_entries = false;
+    bool saw_trailer = false;
     while (tok.next(t)) {
         if (t == "trailer") {
             // Read trailer dictionary
@@ -330,23 +326,30 @@ static bool parse_xref_table_at(pt_context *ctx, pt_state *st, long table_offset
                         dict_end++;
                     }
                 }
+                if (depth != 0) return false;
                 std::string dict = trailer_str.substr(dict_start, dict_end - dict_start);
+                long size = parse_dict_int(dict, "/Size", 0);
+                if (size <= 0) return false;
                 parse_root_from_dict(st, dict);
                 out_prev = parse_dict_int(dict, "/Prev", 0);
                 out_xref_stm = parse_dict_int(dict, "/XRefStm", 0);
+                saw_trailer = true;
             }
             break;
         }
 
         // Must be subsection header: <start_obj> <count>
         char *end = nullptr;
-        int start_obj = (int)strtol(t.c_str(), &end, 10);
-        if (!end || end == t.c_str()) break;
+        long start_obj_long = strtol(t.c_str(), &end, 10);
+        if (!end || end == t.c_str() || *end != '\0' || start_obj_long < 0 || start_obj_long > 10000000) return false;
         if (!tok.next(t)) break;
-        int count = (int)strtol(t.c_str(), &end, 10);
-        if (!end || end == t.c_str()) break;
+        long count_long = strtol(t.c_str(), &end, 10);
+        if (!end || end == t.c_str() || *end != '\0' || count_long < 0 || count_long > 10000000) return false;
 
-        if (count < 0 || count > 10000000) break;
+        int start_obj = (int)start_obj_long;
+        int count = (int)count_long;
+        if ((long long)start_obj + count > 10000000) return false;
+        saw_entries = saw_entries || count > 0;
 
         int required_size = start_obj + count + 1;
         if (required_size > (int)st->xref->xref_store.size()) {
@@ -355,13 +358,14 @@ static bool parse_xref_table_at(pt_context *ctx, pt_state *st, long table_offset
 
         for (int i = 0; i < count; i++) {
             std::string t_offset, t_gen, t_status;
-            if (!tok.next(t_offset) || !tok.next(t_gen) || !tok.next(t_status)) break;
+            if (!tok.next(t_offset) || !tok.next(t_gen) || !tok.next(t_status)) return false;
 
             long offset = strtol(t_offset.c_str(), &end, 10);
-            if (!end || end == t_offset.c_str()) continue;
+            if (!end || end == t_offset.c_str() || *end != '\0' || offset < 0) return false;
             int gen = (int)strtol(t_gen.c_str(), &end, 10);
-            if (!end || end == t_gen.c_str()) continue;
-            char status = t_status.empty() ? 'f' : t_status[0];
+            if (!end || end == t_gen.c_str() || *end != '\0' || gen < 0 || gen > 65535) return false;
+            if (t_status != "n" && t_status != "f") return false;
+            char status = t_status[0];
 
             int obj_id = start_obj + i;
             if (obj_id >= (int)st->xref->xref_store.size()) {
@@ -369,7 +373,7 @@ static bool parse_xref_table_at(pt_context *ctx, pt_state *st, long table_offset
             }
 
             // Keep newer revision (do not overwrite if already populated)
-            if (st->xref->xref_store[obj_id].byte_offset == 0 && obj_id != 0) {
+            if (st->xref->xref_store[obj_id].status_obj == 0 && obj_id != 0) {
                 st->xref->xref_store[obj_id].obj_id = obj_id;
                 st->xref->xref_store[obj_id].byte_offset = offset;
                 st->xref->xref_store[obj_id].gen_num = gen;
@@ -379,7 +383,166 @@ static bool parse_xref_table_at(pt_context *ctx, pt_state *st, long table_offset
         }
     }
 
-    return true;
+    return saw_entries && saw_trailer;
+}
+
+static long recover_xref_table_offset(pt_context *ctx, pt_state *st, long file_size) {
+    const long scan_sizes[] = { 65536, 262144, 1048576, 4194304, 16777216 };
+    for (long scan_size : scan_sizes) {
+        scan_size = std::min(scan_size, file_size);
+        if (scan_size <= 0 || ctx->file->seek(ctx, ctx->file->f, -scan_size, PT_SEEK_END) != 0) continue;
+        long scan_start = file_size - scan_size;
+        std::vector<char> buffer((size_t)scan_size + 1, 0);
+        size_t bytes_read = ctx->file->read(ctx, buffer.data(), 1, (size_t)scan_size, ctx->file->f);
+        if (bytes_read == 0) continue;
+        std::string tail(buffer.data(), bytes_read);
+        size_t pos = tail.rfind("xref");
+        while (pos != std::string::npos) {
+            bool line_start = pos == 0 || tail[pos - 1] == '\n' || tail[pos - 1] == '\r';
+            bool token_end = pos + 4 == tail.size() || isspace((unsigned char)tail[pos + 4]);
+            long candidate = scan_start + (long)pos;
+            if (line_start && token_end && candidate != st->xref->start_xref) {
+                auto saved_entries = st->xref->xref_store;
+                int saved_root = st->xref->root_obj;
+                int saved_root_gen = st->xref->root_gen_num;
+                st->xref->xref_store.clear();
+                st->xref->root_obj = 0;
+                st->xref->root_gen_num = 0;
+                long prev = 0, xref_stm = 0;
+                bool valid = parse_xref_table_at(ctx, st, candidate, prev, xref_stm) &&
+                             !st->xref->xref_store.empty();
+                st->xref->xref_store = std::move(saved_entries);
+                st->xref->root_obj = saved_root;
+                st->xref->root_gen_num = saved_root_gen;
+                if (valid) return candidate;
+            }
+            if (pos == 0) break;
+            pos = tail.rfind("xref", pos - 1);
+        }
+        if (scan_size >= file_size) break;
+    }
+    return 0;
+}
+
+static bool xref_object_header_at(pt_context *ctx, long offset, int object_id, int generation) {
+    if (offset < 0 || ctx->file->seek(ctx, ctx->file->f, offset, PT_SEEK_SET) != 0) return false;
+    char header[64] = {0};
+    size_t n = ctx->file->read(ctx, header, 1, sizeof(header) - 1, ctx->file->f);
+    if (n == 0) return false;
+    char *p = header;
+    char *end = nullptr;
+    while (*p && isspace((unsigned char)*p)) p++;
+    long parsed_id = strtol(p, &end, 10);
+    if (end == p || parsed_id != object_id) return false;
+    p = end;
+    if (!*p || !isspace((unsigned char)*p)) return false;
+    while (*p && isspace((unsigned char)*p)) p++;
+    long parsed_generation = strtol(p, &end, 10);
+    if (end == p || parsed_generation != generation) return false;
+    p = end;
+    if (!*p || !isspace((unsigned char)*p)) return false;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strlen(p) < 3 || strncmp(p, "obj", 3) != 0) return false;
+    char after_obj = p[3];
+    return after_obj == 0 || isspace((unsigned char)after_obj) || after_obj == '<' ||
+           after_obj == '[' || after_obj == '(' || after_obj == '/' || after_obj == '%';
+}
+
+static bool repair_xref_offsets(pt_context *ctx, pt_state *st) {
+    ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_END);
+    long file_size = ctx->file->tell(ctx, ctx->file->f);
+    if (file_size <= 0) return false;
+
+    std::set<int> invalid_ids;
+    std::map<int, int> generations;
+    for (size_t id = 1; id < st->xref->xref_store.size(); id++) {
+        const auto &entry = st->xref->xref_store[id];
+        if (entry.status_obj != 'n' || entry.stream_type_f1 != 1) continue;
+        if (entry.byte_offset <= 0 || entry.byte_offset >= file_size ||
+            !xref_object_header_at(ctx, entry.byte_offset, (int)id, entry.gen_num)) {
+            invalid_ids.insert((int)id);
+            generations[(int)id] = entry.gen_num;
+        }
+    }
+    if (invalid_ids.empty()) return true;
+
+    const long chunk_size = 4 * 1024 * 1024;
+    const long overlap = 64;
+    std::map<int, long> recovered;
+    for (long chunk_start = 0; chunk_start < file_size; chunk_start += chunk_size) {
+        long read_start = std::max(0L, chunk_start - overlap);
+        long read_end = std::min(file_size, chunk_start + chunk_size + overlap);
+        size_t read_size = (size_t)(read_end - read_start);
+        if (ctx->file->seek(ctx, ctx->file->f, read_start, PT_SEEK_SET) != 0) return false;
+        std::vector<char> bytes(read_size);
+        size_t n = ctx->file->read(ctx, bytes.data(), 1, read_size, ctx->file->f);
+        if (n == 0) return false;
+
+        size_t scan_begin = (size_t)(chunk_start - read_start);
+        size_t scan_end = std::min(n, scan_begin + (size_t)chunk_size);
+        for (size_t pos = scan_begin; pos + 3 <= scan_end; pos++) {
+            if (bytes[pos] != 'o' || bytes[pos + 1] != 'b' || bytes[pos + 2] != 'j') continue;
+            if (pos + 3 < n && !isspace((unsigned char)bytes[pos + 3]) &&
+                bytes[pos + 3] != '<' && bytes[pos + 3] != '[' && bytes[pos + 3] != '(' &&
+                bytes[pos + 3] != '/' && bytes[pos + 3] != '%') continue;
+
+            size_t p = pos;
+            while (p > 0 && isspace((unsigned char)bytes[p - 1])) p--;
+            size_t gen_end = p;
+            while (p > 0 && isdigit((unsigned char)bytes[p - 1])) p--;
+            if (p == gen_end) continue;
+            char *end = nullptr;
+            long generation = strtol(bytes.data() + p, &end, 10);
+            if (end != bytes.data() + gen_end) continue;
+            while (p > 0 && isspace((unsigned char)bytes[p - 1])) p--;
+            size_t id_end = p;
+            while (p > 0 && isdigit((unsigned char)bytes[p - 1])) p--;
+            if (p == id_end || (p > 0 && !isspace((unsigned char)bytes[p - 1]))) continue;
+            long object_id = strtol(bytes.data() + p, &end, 10);
+            if (end != bytes.data() + id_end || object_id <= 0 || object_id > 10000000) continue;
+            int id = (int)object_id;
+            auto wanted = generations.find(id);
+            if (wanted == generations.end() || wanted->second != generation) continue;
+
+            size_t body = pos + 3;
+            while (body < n && isspace((unsigned char)bytes[body])) body++;
+            if (body >= n) continue;
+            char first_value = bytes[body];
+            bool valid_value = first_value == '<' || first_value == '[' || first_value == '(' ||
+                               first_value == '/' || first_value == '+' || first_value == '-' ||
+                               isdigit((unsigned char)first_value) || first_value == 't' ||
+                               first_value == 'f' || first_value == 'n';
+            if (!valid_value) continue;
+            long absolute = read_start + (long)p;
+            auto found = recovered.find(id);
+            if (found == recovered.end() || absolute > found->second) recovered[id] = absolute;
+        }
+    }
+
+    for (int id : invalid_ids) {
+        auto found = recovered.find(id);
+        if (found == recovered.end()) {
+            st->xref->xref_store[id].byte_offset = 0;
+            st->xref->xref_store[id].status_obj = 'f';
+            st->xref->xref_store[id].stream_type_f1 = 0;
+        } else {
+            st->xref->xref_store[id].byte_offset = found->second;
+        }
+    }
+    if (st->xref->root_obj <= 0 || st->xref->root_obj >= (int)st->xref->xref_store.size()) return false;
+    const auto &root = st->xref->xref_store[st->xref->root_obj];
+    if (root.status_obj != 'n') return false;
+    if (root.stream_type_f1 == 1) {
+        return xref_object_header_at(ctx, root.byte_offset, st->xref->root_obj, root.gen_num);
+    }
+    if (root.stream_type_f1 == 2) {
+        int object_stream_id = (int)root.byte_offset;
+        if (object_stream_id <= 0 || object_stream_id >= (int)st->xref->xref_store.size()) return false;
+        const auto &object_stream = st->xref->xref_store[object_stream_id];
+        return object_stream.status_obj == 'n' && object_stream.stream_type_f1 == 1 &&
+               xref_object_header_at(ctx, object_stream.byte_offset, object_stream_id, object_stream.gen_num);
+    }
+    return false;
 }
 
 // Backward-compatible parse_xref_table wrapper
@@ -590,7 +753,7 @@ static bool parse_xref_stream_at(pt_context *ctx, pt_state *st, long stream_offs
                 field3 = (field3 << 8) | stream_data[data_pos + w1 + w2 + j];
             }
 
-            if (st->xref->xref_store[cur_id].byte_offset == 0 && cur_id != 0) {
+            if (st->xref->xref_store[cur_id].status_obj == 0 && cur_id != 0) {
                 st->xref->xref_store[cur_id].obj_id = cur_id;
                 st->xref->xref_store[cur_id].stream_type_f1 = (uint8)type;
                 st->xref->xref_store[cur_id].byte_offset = field2;
@@ -601,7 +764,7 @@ static bool parse_xref_stream_at(pt_context *ctx, pt_state *st, long stream_offs
         }
     }
 
-    return true;
+    return !chunks.empty() && data_pos > 0;
 }
 
 // Backward-compatible parse_xref_stream wrapper
@@ -623,17 +786,14 @@ long lookup_offset(pt_context *ctx, pt_state *st, int target_obj) {
 }
 
 // Build complete XRef dictionary by traversing all revisions (/Prev and /XRefStm)
-int dictionary_xref(pt_context *ctx, pt_state *st) {
-    if (st->xref->start_xref <= 0) {
-        find_xref_table(ctx, st);
-    }
-    if (st->xref->start_xref <= 0) return ctx->doc = PT_DOC_INVALID;
-
+static bool parse_xref_chain_at(pt_context *ctx, pt_state *st, long initial_offset, int initial_type) {
+    st->xref->xref_store.clear();
+    st->xref->root_obj = 0;
+    st->xref->root_gen_num = 0;
     std::vector<long> queue;
     std::set<long> visited;
-
-    queue.push_back(st->xref->start_xref);
-    int initial_doc_type = detect_xref_type_at(ctx, st->xref->start_xref);
+    queue.push_back(initial_offset);
+    bool initial_parsed = false;
 
     while (!queue.empty()) {
         long current_xref = queue.front();
@@ -642,12 +802,15 @@ int dictionary_xref(pt_context *ctx, pt_state *st) {
         if (current_xref <= 0 || visited.count(current_xref)) continue;
         visited.insert(current_xref);
 
-        int type = detect_xref_type_at(ctx, current_xref);
+        long detected_offset = current_xref;
+        int type = detect_xref_type_at(ctx, detected_offset);
+        if (detected_offset > 0) current_xref = detected_offset;
         long prev_xref = 0;
         long xref_stm = 0;
+        bool parsed = false;
 
         if (type == PT_DOC_TABLE) {
-            parse_xref_table_at(ctx, st, current_xref, prev_xref, xref_stm);
+            parsed = parse_xref_table_at(ctx, st, current_xref, prev_xref, xref_stm);
             if (xref_stm > 0 && !visited.count(xref_stm)) {
                 queue.push_back(xref_stm);
             }
@@ -655,18 +818,44 @@ int dictionary_xref(pt_context *ctx, pt_state *st) {
                 queue.push_back(prev_xref);
             }
         } else if (type == PT_DOC_STREAM) {
-            parse_xref_stream_at(ctx, st, current_xref, prev_xref);
+            parsed = parse_xref_stream_at(ctx, st, current_xref, prev_xref);
             if (prev_xref > 0 && !visited.count(prev_xref)) {
                 queue.push_back(prev_xref);
             }
         }
+        if (visited.size() == 1) initial_parsed = parsed;
     }
 
     st->xref->total_entries = (int)st->xref->xref_store.size();
+    return initial_parsed && !st->xref->xref_store.empty() && st->xref->root_obj > 0 &&
+           (initial_type == PT_DOC_TABLE || initial_type == PT_DOC_STREAM) &&
+           repair_xref_offsets(ctx, st);
+}
 
-    if (!st->xref->xref_store.empty() && (initial_doc_type == PT_DOC_TABLE || initial_doc_type == PT_DOC_STREAM)) {
-        return ctx->doc = (pt_doc)initial_doc_type;
+int dictionary_xref(pt_context *ctx, pt_state *st) {
+    if (st->xref->start_xref <= 0) {
+        find_xref_table(ctx, st);
     }
+    if (st->xref->start_xref <= 0) return ctx->doc = PT_DOC_INVALID;
+
+    long initial_offset = st->xref->start_xref;
+    int initial_type = detect_xref_type_at(ctx, initial_offset);
+    if (initial_type != PT_DOC_INVALID && parse_xref_chain_at(ctx, st, initial_offset, initial_type)) {
+        st->xref->start_xref = initial_offset;
+        return ctx->doc = (pt_doc)initial_type;
+    }
+
+    ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_END);
+    long file_size = ctx->file->tell(ctx, ctx->file->f);
+    long recovered = recover_xref_table_offset(ctx, st, file_size);
+    if (recovered > 0 && parse_xref_chain_at(ctx, st, recovered, PT_DOC_TABLE)) {
+        st->xref->start_xref = recovered;
+        return ctx->doc = PT_DOC_TABLE;
+    }
+
+    st->xref->xref_store.clear();
+    st->xref->root_obj = 0;
+    st->xref->root_gen_num = 0;
     return ctx->doc = PT_DOC_INVALID;
 }
 

@@ -41,6 +41,7 @@ int pt_font_open(pt_font *font, const uint8_t *data, size_t size) {
     }
 
     font->num_tables = be16(data + 4);
+    if ((size_t)font->num_tables > (size - 12) / 16) return -1;
     font->tables = (pt_sfnt_table*)calloc(font->num_tables, sizeof(pt_sfnt_table));
     if (!font->tables) return -1;
 
@@ -54,6 +55,10 @@ int pt_font_open(pt_font *font, const uint8_t *data, size_t size) {
         uint32_t tag = font->tables[i].tag;
         uint32_t off = font->tables[i].offset;
         uint32_t len = font->tables[i].length;
+        if ((size_t)off > size || (size_t)len > size - (size_t)off) {
+            pt_font_close(font);
+            return -1;
+        }
 
         if      (tag == PT_TAG_head) font->off_head = off;
         else if (tag == PT_TAG_hhea) font->off_hhea = off;
@@ -104,9 +109,11 @@ void pt_glyph_set_free(pt_glyph_set *gs) {
     }
 }
 
-static uint16_t cmap_lookup_f4(const uint8_t *seg, uint16_t codepoint, int seg_count) {
+static uint16_t cmap_lookup_f4(const uint8_t *seg, size_t length, uint16_t codepoint) {
+    if (length < 16) return 0;
     uint16_t segCountX2 = be16(seg + 6);
     int sc = segCountX2 / 2;
+    if (sc <= 0 || (size_t)sc > (length - 16) / 8) return 0;
     const uint8_t *end_code     = seg + 14;
     const uint8_t *start_code   = end_code + sc * 2 + 2;
     const uint8_t *id_delta     = start_code + sc * 2;
@@ -122,10 +129,33 @@ static uint16_t cmap_lookup_f4(const uint8_t *seg, uint16_t codepoint, int seg_c
         if (roff == 0) {
             return (uint16_t)((codepoint + delta) & 0xFFFF);
         } else {
-            const uint8_t *p = id_range_off + i * 2 + roff + (codepoint - start) * 2;
+            size_t p_off = (size_t)(id_range_off - seg) + (size_t)i * 2 + roff + (size_t)(codepoint - start) * 2;
+            if (p_off > length || length - p_off < 2) return 0;
+            const uint8_t *p = seg + p_off;
             uint16_t gid = be16(p);
             if (gid == 0) return 0;
             return (uint16_t)((gid + delta) & 0xFFFF);
+        }
+    }
+    return 0;
+}
+
+static uint16_t cmap_lookup_f12(const uint8_t *sub, size_t length, uint32_t codepoint) {
+    if (length < 16 || be16(sub) != 12) return 0;
+    uint32_t sub_length = be32(sub + 4);
+    uint32_t groups = be32(sub + 12);
+    if (sub_length > length || sub_length < 16 || groups > (sub_length - 16) / 12) return 0;
+    size_t lo = 0, hi = groups;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const uint8_t *group = sub + 16 + mid * 12;
+        uint32_t first = be32(group);
+        uint32_t last = be32(group + 4);
+        if (codepoint < first) hi = mid;
+        else if (codepoint > last) lo = mid + 1;
+        else {
+            uint32_t gid = be32(group + 8) + (codepoint - first);
+            return gid <= 0xFFFF ? (uint16_t)gid : 0;
         }
     }
     return 0;
@@ -141,29 +171,55 @@ void pt_cmap_mark(const pt_font *font, pt_glyph_set *gs,
         }
     }
 
-    if (!font->off_cmap) return;
+    if (!font->off_cmap || font->off_cmap > font->size || font->size - font->off_cmap < 4) return;
     const uint8_t *cmap = font->data + font->off_cmap;
     uint16_t n_subtables = be16(cmap + 2);
+    size_t cmap_length = 0;
+    for (int i = 0; i < font->num_tables; i++) {
+        if (font->tables[i].tag == PT_TAG_cmap && font->tables[i].offset == font->off_cmap) {
+            cmap_length = font->tables[i].length;
+            break;
+        }
+    }
+    if (cmap_length < 4 || cmap_length > font->size - font->off_cmap ||
+        n_subtables > (cmap_length - 4) / 8) return;
 
-    const uint8_t *chosen = NULL;
+    const uint8_t *chosen_f4 = NULL;
+    size_t chosen_f4_len = 0;
+    const uint8_t *chosen_f12 = NULL;
+    size_t chosen_f12_len = 0;
     for (int i = 0; i < n_subtables; i++) {
         const uint8_t *rec = cmap + 4 + i * 8;
         uint16_t plat = be16(rec);
         uint16_t enc  = be16(rec + 2);
         uint32_t off  = be32(rec + 4);
+        if (off > cmap_length || cmap_length - off < 2) continue;
         const uint8_t *sub = cmap + off;
         uint16_t fmt = be16(sub);
-        if (fmt == 4 && ((plat == 3 && enc == 1) || (plat == 0))) {
-            chosen = sub;
-            if (plat == 3 && enc == 1) break;
+        if (fmt == 4 && ((plat == 3 && enc == 1) || plat == 0)) {
+            if (cmap_length - off < 4) continue;
+            uint16_t sub_len = be16(sub + 2);
+            if (sub_len > cmap_length - off || sub_len < 16) continue;
+            if (!chosen_f4 || (plat == 3 && enc == 1)) {
+                chosen_f4 = sub;
+                chosen_f4_len = sub_len;
+            }
+        } else if (fmt == 12 && ((plat == 3 && enc == 10) || plat == 0)) {
+            if (cmap_length - off < 16) continue;
+            uint32_t sub_len = be32(sub + 4);
+            if (sub_len > cmap_length - off || sub_len < 16) continue;
+            if (!chosen_f12 || (plat == 3 && enc == 10)) {
+                chosen_f12 = sub;
+                chosen_f12_len = sub_len;
+            }
         }
     }
-    if (!chosen) return;
+    if (!chosen_f4 && !chosen_f12) return;
 
     for (size_t k = 0; k < count; k++) {
-        if (codepoints[k] > 0xFFFF) continue;
-        uint16_t gid = cmap_lookup_f4(chosen, (uint16_t)codepoints[k],
-                                      be16(chosen + 6) / 2);
+        uint16_t gid = chosen_f12 ? cmap_lookup_f12(chosen_f12, chosen_f12_len, codepoints[k]) : 0;
+        if (!gid && chosen_f4 && codepoints[k] <= 0xFFFF)
+            gid = cmap_lookup_f4(chosen_f4, chosen_f4_len, (uint16_t)codepoints[k]);
         if (gid > 0 && gid < gs->cap)
             gs->used[gid] = true;
     }

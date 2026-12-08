@@ -43,44 +43,47 @@ pt_state *pt_init_state(pt_context *ctx){
     if (st == NULL){
         return NULL;
     }
-    // doc
-    st->doc = new (std::nothrow) pt_document{};
-    if(st->doc == NULL){
+    try {
+        st->doc = new (std::nothrow) pt_document{};
+        if (st->doc == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        st->xref  = new (std::nothrow) pdf_xref{};
+        if (st->xref == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        st->page = new (std::nothrow) pdf_page{};
+        if (st->page == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        st->parser = new (std::nothrow) pdf_parser{};
+        if (st->parser == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        st->stream = new (std::nothrow) pdf_stream{};
+        if (st->stream == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        st->writer = new (std::nothrow) pdf_writer{};
+        if (st->writer == NULL){
+            drop_state(st);
+            return NULL;
+        }
+        main_doc(ctx, st);
+        main_xref(st);
+        main_page(ctx, st);
+        main_parser(ctx, st);
+        main_stream(ctx, st);
+        main_writer(st);
+        st->free = drop_state;
+        return st;
+    } catch (...) {
         drop_state(st);
         return NULL;
     }
-    // xref
-    st->xref  = new (std::nothrow) pdf_xref{};
-    if (st->xref == NULL){
-        drop_state(st);
-        return NULL;
-    }
-    st->page = new (std::nothrow) pdf_page{};
-    if (st->page == NULL){
-        drop_state(st);
-        return NULL;
-    }
-    st->parser = new (std::nothrow) pdf_parser{};
-    if (st->parser == NULL){
-        drop_state(st);
-        return NULL;
-    }
-    st->stream = new (std::nothrow) pdf_stream{};
-    if (st->stream == NULL){
-        drop_state(st);
-        return NULL;
-    }
-    st->writer = new (std::nothrow) pdf_writer{};
-    if (st->writer == NULL){
-        drop_state(st);
-        return NULL;
-    }
-    main_doc(ctx, st);
-    main_xref(st);
-    main_page(ctx, st);
-    main_parser(ctx, st);
-    main_stream(ctx, st);
-    main_writer(st);
-    st->free = drop_state;
-    return st;
 }

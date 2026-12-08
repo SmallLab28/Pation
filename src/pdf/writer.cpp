@@ -1,9 +1,11 @@
+#include <vector>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 #include <chrono>
 #include <ctime>
+#include <cstdarg>
 #include "pdf/writer.h"
 #include "pdf/page.h"
 #include "pdf/xref.h"
@@ -42,15 +44,91 @@ static FILE *pt_writer_open_utf8(const char *path, const char *mode) {
         MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen);
         MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode.data(), mlen);
         FILE *f = _wfopen(wpath.data(), wmode.data());
-        if (f) return f;
+        return f;
     }
-    return fopen(path, mode);
+    return NULL;
+}
+
+static bool pt_writer_replace_utf8(const char *source, const char *destination) {
+    int source_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source, -1, NULL, 0);
+    int destination_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, destination, -1, NULL, 0);
+    if (source_len <= 0 || destination_len <= 0) return false;
+    std::vector<wchar_t> wsource((size_t)source_len);
+    std::vector<wchar_t> wdestination((size_t)destination_len);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, source, -1, wsource.data(), source_len) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, destination, -1, wdestination.data(), destination_len)) return false;
+    return MoveFileExW(wsource.data(), wdestination.data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+static void pt_writer_remove_utf8(const char *path) {
+    int path_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (path_len <= 0) return;
+    std::vector<wchar_t> wpath((size_t)path_len);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath.data(), path_len)) DeleteFileW(wpath.data());
 }
 #else
 static FILE *pt_writer_open_utf8(const char *path, const char *mode) {
     return fopen(path, mode);
 }
+
+static bool pt_writer_replace_utf8(const char *source, const char *destination) {
+    return rename(source, destination) == 0;
+}
+
+static void pt_writer_remove_utf8(const char *path) {
+    remove(path);
+}
 #endif
+
+struct PtWriterTempOutput {
+    FILE *file;
+    const std::string *path;
+    bool committed;
+
+    PtWriterTempOutput(FILE *output, const std::string &temporary_path)
+        : file(output), path(&temporary_path), committed(false) {}
+
+    ~PtWriterTempOutput() {
+        if (file) fclose(file);
+        if (!committed && path) pt_writer_remove_utf8(path->c_str());
+    }
+
+    int close() {
+        if (!file) return 0;
+        FILE *output = file;
+        file = nullptr;
+        return fclose(output);
+    }
+};
+
+static long pt_writer_tell(FILE *file, bool &ok) {
+    long position = ftell(file);
+    if (position < 0) ok = false;
+    return position;
+}
+
+static bool pt_writer_validate_pdf(const char *path) {
+    pt_context *check_ctx = pt_ctx_create();
+    if (!check_ctx) return false;
+    pt_state *check_st = nullptr;
+    bool valid = false;
+    try {
+        check_ctx->file->file_name = path;
+        check_st = pt_init_state(check_ctx);
+        if (check_st && check_st->doc->check_magic_byte(check_ctx, check_st) && check_st->xref) {
+            check_st->xref->find(check_ctx, check_st);
+            int xref_type = check_st->xref->dictionary(check_ctx, check_st);
+            valid = (xref_type == PT_DOC_TABLE || xref_type == PT_DOC_STREAM) &&
+                    check_st->xref->root_obj > 0;
+            if (valid) check_st->xref->trailer(check_ctx, check_st);
+        }
+    } catch (...) {
+        valid = false;
+    }
+    if (check_st) check_st->free(check_st);
+    check_ctx->free(check_ctx);
+    return valid;
+}
 
 struct MemWriter {
     std::vector<uint8_t> data;
@@ -223,11 +301,12 @@ static int g_skip_color = 0;
 static int g_skip_decode = 0;
 static int g_skip_filter = 0;
 static std::vector<uint32_t> g_font_codepoints;
-static bool s_used_codepoints[65536];
+static bool s_used_codepoints[0x110000];
 static std::unordered_set<int> s_dropped_ids;
+static std::unordered_set<int> s_subset_font_program_ids;
 
 static inline void add_font_codepoint(uint32_t c) {
-    if (c < 65536 && !s_used_codepoints[c]) {
+    if (c < 0x110000 && !(c >= 0xD800 && c <= 0xDFFF) && !s_used_codepoints[c]) {
         s_used_codepoints[c] = true;
         g_font_codepoints.push_back(c);
     }
@@ -860,6 +939,7 @@ FlatObj process_stream_obj(pt_context *ctx, pt_state *st, int obj_id, int gen, c
                 fo.data.insert(fo.data.end(), final_font.begin(), final_font.end());
                 const char *tail = "\nendstream\nendobj\n";
                 fo.data.insert(fo.data.end(), tail, tail + strlen(tail));
+                s_subset_font_program_ids.insert(obj_id);
                 g_font_subset++;
                 return fo;
             }
@@ -1280,6 +1360,158 @@ FlatObj process_stream_obj(pt_context *ctx, pt_state *st, int obj_id, int gen, c
     return fo;
 }
 
+static std::string pdf_name_value(const std::string &dict, const std::string &key) {
+    size_t pos = dict.find(key);
+    while (pos != std::string::npos) {
+        size_t p = pos + key.size();
+        if (p < dict.size() && !is_pdf_delimiter(dict[p])) {
+            pos = dict.find(key, p);
+            continue;
+        }
+        while (p < dict.size() && isspace((unsigned char)dict[p])) p++;
+        if (p >= dict.size() || dict[p] != '/') return {};
+        size_t start = ++p;
+        while (p < dict.size() && !is_pdf_delimiter(dict[p])) p++;
+        return dict.substr(start, p - start);
+    }
+    return {};
+}
+
+static bool replace_pdf_name_value(std::string &dict, const std::string &key, const std::string &value) {
+    size_t pos = dict.find(key);
+    while (pos != std::string::npos) {
+        size_t p = pos + key.size();
+        if (p < dict.size() && !is_pdf_delimiter(dict[p])) {
+            pos = dict.find(key, p);
+            continue;
+        }
+        while (p < dict.size() && isspace((unsigned char)dict[p])) p++;
+        if (p >= dict.size() || dict[p] != '/') return false;
+        size_t start = ++p;
+        while (p < dict.size() && !is_pdf_delimiter(dict[p])) p++;
+        dict.replace(start, p - start, value);
+        return true;
+    }
+    return false;
+}
+
+static bool is_subset_font_name(const std::string &name) {
+    if (name.size() < 8 || name[6] != '+') return false;
+    for (size_t i = 0; i < 6; i++) {
+        if (name[i] < 'A' || name[i] > 'Z') return false;
+    }
+    return true;
+}
+
+static bool replace_object_pdf_name(FlatObj &obj, const std::string &key, const std::string &value) {
+    if (obj.data.empty()) return false;
+    std::string bytes(obj.data.begin(), obj.data.end());
+    std::string dict = extract_dict(obj.data);
+    if (dict.empty() || !replace_pdf_name_value(dict, key, value)) return false;
+    size_t pos = bytes.find(extract_dict(obj.data));
+    if (pos == std::string::npos) return false;
+    bytes.replace(pos, extract_dict(obj.data).size(), dict);
+    obj.data.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
+static bool ensure_subset_font_names(std::map<int, FlatObj> &objects) {
+    std::unordered_map<int, std::string> descriptor_names;
+    std::unordered_map<int, std::string> font_prefixes;
+    for (auto &entry : objects) {
+        FlatObj &obj = entry.second;
+        std::string dict = extract_dict(obj.data);
+        if (dict.empty()) continue;
+        std::unordered_set<int> program_ids;
+        collect_ref_ids_for_key(dict, "/FontFile", program_ids);
+        collect_ref_ids_for_key(dict, "/FontFile2", program_ids);
+        collect_ref_ids_for_key(dict, "/FontFile3", program_ids);
+        bool has_embedded_program = !program_ids.empty();
+        bool was_subset = false;
+        for (int program_id : program_ids) {
+            if (s_subset_font_program_ids.count(program_id)) was_subset = true;
+        }
+        if (!has_embedded_program) continue;
+
+        std::string font_name = pdf_name_value(dict, "/FontName");
+        if (font_name.empty()) {
+            printf("writer: ERROR: embedded font descriptor %d has no /FontName\n", obj.id);
+            return false;
+        }
+        std::string prefix;
+        if (is_subset_font_name(font_name)) {
+            prefix = font_name.substr(0, 7);
+        } else {
+            if (!was_subset) {
+                printf("writer: ERROR: embedded font %s could not be subset\n", font_name.c_str());
+                return false;
+            }
+            uint32_t hash = (uint32_t)mz_crc32(0, (const unsigned char*)font_name.data(), font_name.size());
+            for (int program_id : program_ids) {
+                hash = (uint32_t)mz_crc32(hash, (const unsigned char*)&program_id, sizeof(program_id));
+            }
+            char chars[7];
+            for (int i = 5; i >= 0; i--) {
+                chars[i] = (char)('A' + hash % 26);
+                hash /= 26;
+            }
+            chars[6] = '+';
+            prefix.assign(chars, sizeof(chars));
+            font_name = prefix + font_name;
+            replace_object_pdf_name(obj, "/FontName", font_name);
+        }
+        descriptor_names[obj.id] = font_name;
+        font_prefixes[obj.id] = prefix;
+    }
+
+    std::unordered_set<int> descriptor_font_objects;
+    for (auto &entry : objects) {
+        std::string dict = extract_dict(entry.second.data);
+        if (dict.empty()) continue;
+        std::unordered_set<int> descriptor_ids;
+        collect_ref_ids_for_key(dict, "/FontDescriptor", descriptor_ids);
+        for (int descriptor_id : descriptor_ids) {
+            auto name_it = descriptor_names.find(descriptor_id);
+            if (name_it == descriptor_names.end()) continue;
+            descriptor_font_objects.insert(entry.first);
+            std::string base_name = pdf_name_value(dict, "/BaseFont");
+            if (!base_name.empty()) {
+                if (is_subset_font_name(base_name)) base_name = base_name.substr(7);
+                replace_object_pdf_name(entry.second, "/BaseFont", font_prefixes[descriptor_id] + base_name);
+            }
+        }
+    }
+
+    for (auto &entry : objects) {
+        if (descriptor_font_objects.count(entry.first)) continue;
+        std::string dict = extract_dict(entry.second.data);
+        if (dict.empty() || dict.find("/DescendantFonts") == std::string::npos) continue;
+        std::regex ref_re(R"((\d+)\s+\d+\s+R)");
+        std::string prefix;
+        for (std::sregex_iterator it(dict.begin(), dict.end(), ref_re), end; it != end; ++it) {
+            int child_id = safe_stoi((*it)[1].str());
+            if (!descriptor_font_objects.count(child_id)) continue;
+            auto child = objects.find(child_id);
+            if (child == objects.end()) continue;
+            std::string child_dict = extract_dict(child->second.data);
+            std::unordered_set<int> descriptor_ids;
+            collect_ref_ids_for_key(child_dict, "/FontDescriptor", descriptor_ids);
+            for (int descriptor_id : descriptor_ids) {
+                auto prefix_it = font_prefixes.find(descriptor_id);
+                if (prefix_it != font_prefixes.end()) prefix = prefix_it->second;
+            }
+        }
+        if (!prefix.empty()) {
+            std::string base_name = pdf_name_value(dict, "/BaseFont");
+            if (!base_name.empty()) {
+                if (is_subset_font_name(base_name)) base_name = base_name.substr(7);
+                replace_object_pdf_name(entry.second, "/BaseFont", prefix + base_name);
+            }
+        }
+    }
+    return true;
+}
+
 static void remove_unreachable_objects(std::map<int, FlatObj> &output_objs, int root_obj) {
     if (root_obj <= 0 || output_objs.empty()) return;
     if (output_objs.find(root_obj) == output_objs.end()) return;
@@ -1383,12 +1615,13 @@ static std::string pt_get_pdf_timestamp() {
 }
 
 int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
-    if (!st->xref || st->xref->xref_store.empty()) return -1;
+    if (!ctx || !ctx->file || !st || !st->xref || st->xref->xref_store.empty() || !out_path || !*out_path) return -1;
 
     s_cs_cache.clear();
     s_pal_cache.clear();
     s_devicen_cyk_cache.clear();
     s_dropped_ids.clear();
+    s_subset_font_program_ids.clear();
     s_smask_targets.clear();
     s_known_smasks.clear();
 
@@ -1420,6 +1653,9 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             slots.push_back({x.obj_id, x.gen_num, x.byte_offset});
     }
     std::sort(slots.begin(), slots.end(), [](const Slot &a, const Slot &b){ return a.offset < b.offset; });
+    std::unordered_map<int, size_t> slot_indices;
+    slot_indices.reserve(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) slot_indices[slots[i].id] = i;
 
     ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_END);
     long file_size = ctx->file->tell(ctx, ctx->file->f);
@@ -1453,6 +1689,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
 
     memset(s_used_codepoints, 0, sizeof(s_used_codepoints));
     g_font_codepoints.clear();
+    std::unordered_set<int> to_unicode_ids;
     for (size_t i = 0; i < slots.size(); ++i) {
         if (st->writer && st->writer->progress_cb && (i % 20 == 0 || i == 0 || i + 1 == slots.size())) {
             double prep_pct = (double)(i + 1) / slots.size() * 15.0;
@@ -1518,9 +1755,26 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             collect_ref_ids_for_key(s_full, "/Metadata", s_dropped_ids);
             collect_ref_ids_for_key(s_full, "/Thumb", s_dropped_ids);
             collect_ref_ids_for_key(s_full, "/PieceInfo", s_dropped_ids);
-            // Only collect codepoints actually rendered on pages, do not bloat with full ToUnicode CMap
+            collect_ref_ids_for_key(s_full, "/ToUnicode", to_unicode_ids);
+            if (s_full.find("/Type /ObjStm") != std::string::npos ||
+                s_full.find("/Type/ObjStm") != std::string::npos) {
+                auto embedded = extract_objstm(raw);
+                for (const auto &object : embedded) {
+                    collect_ref_ids_for_key(object.second, "/ToUnicode", to_unicode_ids);
+                }
+            }
             collect_used_codes_from_content(raw);
         }
+    }
+
+    // Decode only CMaps referenced by fonts, avoiding unrelated image streams.
+    for (int cmap_id : to_unicode_ids) {
+        auto slot_it = slot_indices.find(cmap_id);
+        if (slot_it == slot_indices.end()) continue;
+        size_t index = slot_it->second;
+        long end_hint = index + 1 < slots.size() ? slots[index + 1].offset : file_size;
+        auto cmap_raw = read_obj_raw(ctx, slots[index].offset, end_hint);
+        if (!cmap_raw.empty()) collect_tounicode_codepoints(cmap_raw);
     }
 
     int n = (int)slots.size();
@@ -1529,6 +1783,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
 
     int current_page = 0;
     int last_reported_page = -1;
+    bool object_processing_failed = false;
 
     std::map<int, FlatObj> output_objs;
     int objstm_containers = 0;
@@ -1645,10 +1900,12 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             } catch (const std::exception& e) {
                 printf("EXCEPTION processing object %d: %s\n", obj_id, e.what());
                 fflush(stdout);
+                object_processing_failed = true;
                 break;
             } catch (...) {
                 printf("UNKNOWN EXCEPTION processing object %d\n", obj_id);
                 fflush(stdout);
+                object_processing_failed = true;
                 break;
             }
 
@@ -1720,6 +1977,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
         }
     }
 
+    if (object_processing_failed) return -1;
 
                         
     printf("writer: ObjStm containers: %d, extracted objects: %d\n", objstm_containers, extracted_objects);
@@ -1735,11 +1993,15 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
     printf("writer: total output objects: %zu\n", output_objs.size());
     fflush(stdout);
 
-    FILE *out = pt_writer_open_utf8(out_path, "wb");
+    std::string temp_path = std::string(out_path) + ".pation-tmp-" +
+        std::to_string((unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count());
+    FILE *out = pt_writer_open_utf8(temp_path.c_str(), "wb");
     if (!out) {
         printf("writer: ERROR: failed to open output file %s\n", out_path);
         return -1;
     }
+    PtWriterTempOutput output_guard(out, temp_path);
+    bool output_io_ok = true;
 
     const char *pdf_header = "%PDF-1.5\n%\xE2\xE3\xCF\xD3\n";
     fwrite(pdf_header, 1, strlen(pdf_header), out);
@@ -1872,6 +2134,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
     }
 
     remove_unreachable_objects(output_objs, root_obj);
+    if (!ensure_subset_font_names(output_objs)) return -1;
 
     // --- Pation Info Dictionary (Anti-circumvention / AGPLv3 Metadata & Signature) ---
     int info_obj_id = ++max_id;
@@ -1997,7 +2260,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             if (fo.data.empty() || fo.id <= 0 || fo.id >= total_size) continue;
             if (packed_obj_map.count(fo.id)) continue; // Packed in ObjStm!
 
-            xref_offsets[fo.id] = (uint64_t)ftell(out);
+            xref_offsets[fo.id] = (uint64_t)pt_writer_tell(out, output_io_ok);
             xref_gens[fo.id]    = fo.gen;
             xref_types[fo.id]   = 1; // Type 1: uncompressed direct object
             fwrite(fo.data.data(), 1, fo.data.size(), out);
@@ -2006,7 +2269,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
         // 2. Write ObjStm containers
         for (auto &c_fo : objstm_containers_list) {
             if (c_fo.id <= 0 || c_fo.id >= total_size) continue;
-            xref_offsets[c_fo.id] = (uint64_t)ftell(out);
+            xref_offsets[c_fo.id] = (uint64_t)pt_writer_tell(out, output_io_ok);
             xref_gens[c_fo.id]    = 0;
             xref_types[c_fo.id]   = 1;
             fwrite(c_fo.data.data(), 1, c_fo.data.size(), out);
@@ -2022,7 +2285,7 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             }
         }
 
-        uint64_t xref_stream_offset = (uint64_t)ftell(out);
+        uint64_t xref_stream_offset = (uint64_t)pt_writer_tell(out, output_io_ok);
         xref_offsets[xref_obj_id] = xref_stream_offset;
         xref_gens[xref_obj_id]    = 0;
         xref_types[xref_obj_id]   = 1;
@@ -2103,13 +2366,13 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
         for (auto &kv : output_objs) {
             FlatObj &fo = kv.second;
             if (fo.data.empty() || fo.id <= 0 || fo.id >= total_size) continue;
-            xref_offsets[fo.id] = (long)ftell(out);
+            xref_offsets[fo.id] = pt_writer_tell(out, output_io_ok);
             xref_gens[fo.id]    = fo.gen;
             xref_used[fo.id]    = true;
             fwrite(fo.data.data(), 1, fo.data.size(), out);
         }
 
-        long xref_start = (long)ftell(out);
+        long xref_start = pt_writer_tell(out, output_io_ok);
         fprintf(out, "xref\n");
         fprintf(out, "0 %d\n", total_size);
         fprintf(out, "0000000000 65535 f \n");
@@ -2130,7 +2393,16 @@ int rewrite_pdf_impl(pt_context *ctx, pt_state *st, const char *out_path) {
             }
         }
     }
-    fclose(out);
+    int flush_result = fflush(out);
+    int stream_error = ferror(out);
+    int close_result = output_guard.close();
+    if (!output_io_ok || flush_result != 0 || stream_error || close_result != 0 ||
+        !pt_writer_validate_pdf(temp_path.c_str()) ||
+        !pt_writer_replace_utf8(temp_path.c_str(), out_path)) {
+        printf("writer: ERROR: failed to write output file %s\n", out_path);
+        return -1;
+    }
+    output_guard.committed = true;
 
     if (st->writer && st->writer->progress_cb) {
         int display_total = (total_pages > 0) ? total_pages : n;
@@ -2221,8 +2493,6 @@ static void collect_used_codes_from_content(const std::vector<uint8_t> &raw) {
 
 static void collect_tounicode_codepoints(const std::vector<uint8_t> &raw) {
     std::string dict_str = extract_dict(raw);
-    if (dict_str.find("/ToUnicode") == std::string::npos &&
-        dict_str.find("/CIDInit") == std::string::npos) return;
     const uint8_t *stream_data = nullptr;
     size_t stream_len = 0;
     if (!extract_stream(raw, &stream_data, &stream_len)) return;
@@ -2231,6 +2501,27 @@ static void collect_tounicode_codepoints(const std::vector<uint8_t> &raw) {
         : std::vector<uint8_t>(stream_data, stream_data + stream_len);
     if (decoded.empty()) return;
     std::string cmap((const char*)decoded.data(), decoded.size());
+    if (cmap.find("beginbfchar") == std::string::npos &&
+        cmap.find("beginbfrange") == std::string::npos) return;
+
+    auto add_unicode_hex = [](const std::string &hex) {
+        if (hex.empty() || (hex.size() & 3) != 0) return;
+        std::vector<uint16_t> units;
+        units.reserve(hex.size() / 4);
+        for (size_t i = 0; i < hex.size(); i += 4) {
+            uint32_t unit = 0;
+            if (!parse_hex_u32(hex.substr(i, 4), unit)) return;
+            units.push_back((uint16_t)unit);
+        }
+        for (size_t i = 0; i < units.size(); i++) {
+            uint32_t cp = units[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < units.size() &&
+                units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (units[++i] - 0xDC00);
+            }
+            add_font_codepoint(cp);
+        }
+    };
 
     size_t pos = 0;
     while ((pos = cmap.find("beginbfchar", pos)) != std::string::npos) {
@@ -2240,10 +2531,10 @@ static void collect_tounicode_codepoints(const std::vector<uint8_t> &raw) {
         std::string sec = cmap.substr(pos, end_pos - pos);
         std::regex r(R"(<([0-9A-Fa-f]+)>\s+<([0-9A-Fa-f]+)>)");
         for (std::sregex_iterator it(sec.begin(), sec.end(), r), end; it != end; ++it) {
-            uint32_t src = 0, dst = 0;
-            if (parse_hex_u32((*it)[1].str(), src) && parse_hex_u32((*it)[2].str(), dst)) {
+            uint32_t src = 0;
+            if (parse_hex_u32((*it)[1].str(), src)) {
                 add_font_codepoint(src);
-                add_font_codepoint(dst);
+                add_unicode_hex((*it)[2].str());
             }
         }
         pos = end_pos + 9;
@@ -2258,13 +2549,18 @@ static void collect_tounicode_codepoints(const std::vector<uint8_t> &raw) {
         std::regex r(R"(<([0-9A-Fa-f]+)>\s+<([0-9A-Fa-f]+)>\s+<([0-9A-Fa-f]+)>)");
         for (std::sregex_iterator it(sec.begin(), sec.end(), r), end; it != end; ++it) {
             uint32_t start = 0, end_c = 0, dst = 0;
+            std::string dst_hex = (*it)[3].str();
             if (parse_hex_u32((*it)[1].str(), start) &&
-                parse_hex_u32((*it)[2].str(), end_c) &&
-                parse_hex_u32((*it)[3].str(), dst)) {
+                parse_hex_u32((*it)[2].str(), end_c)) {
+                bool scalar_range = dst_hex.size() == 4 && parse_hex_u32(dst_hex, dst);
                 if (end_c >= start && (end_c - start) < 65536) {
                     for (uint32_t c = start; c <= end_c; ++c) {
                         add_font_codepoint(c);
-                        add_font_codepoint(dst + (c - start));
+                        if (scalar_range) {
+                            add_font_codepoint(dst + (c - start));
+                        } else {
+                            add_unicode_hex(dst_hex);
+                        }
                     }
                 }
             }

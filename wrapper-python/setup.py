@@ -20,11 +20,14 @@ includes = [
     "../include",
     "../third-party",
     "../third-party/libjpeg-turbo/src",
-    "../third-party/libjpeg-turbo/build_ucrt"
+    "../third-party/libjpeg-turbo/build_ucrt",
+    "../third-party/openjpeg-2.5.4/src/lib/openjp2",
+    "../build/third-party/openjpeg-2.5.4/src/lib/openjp2"
 ]
 
 extra_objs = [
-    "../third-party/libjpeg-turbo/build_ucrt/libturbojpeg.a"
+    "../third-party/libjpeg-turbo/build_ucrt/libturbojpeg.a",
+    "../build/third-party/openjpeg-2.5.4/bin/libopenjp2.a"
 ]
 
 module = Extension(
@@ -32,6 +35,7 @@ module = Extension(
     sources=src_files,
     include_dirs=includes,
     extra_objects=extra_objs,
+    define_macros=[("OPJ_STATIC", "1")],
     extra_compile_args=["-O3", "-std=c++17"]
 )
 

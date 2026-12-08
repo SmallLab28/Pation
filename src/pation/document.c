@@ -33,17 +33,17 @@ double version_of_pdf (pt_context *ctx, pt_state *st){
 
 
 bool is_valid_file(pt_context *ctx, pt_state *st) {
-    ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_SET);
-    char buffer[4] = {0};
-    char pattern_magic_byte[] = "%PDF";
-    ctx->file->gets(ctx, buffer, 4, ctx->file->f);
-    size_t length = strlen(pattern_magic_byte);
-    for (int i = 0; i < length; i++){
-        if(buffer[i] != pattern_magic_byte[i]){
-            return false;
+    if (!ctx || !ctx->file || !ctx->file->f || ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_SET) != 0) return false;
+    char buffer[1024];
+    size_t bytes_read = ctx->file->read(ctx, buffer, 1, sizeof(buffer), ctx->file->f);
+    bool found = false;
+    for (size_t i = 0; i + 4 <= bytes_read; i++) {
+        if (memcmp(buffer + i, "%PDF", 4) == 0) {
+            found = true;
+            break;
         }
     }
-    return true;
+    return ctx->file->seek(ctx, ctx->file->f, 0, PT_SEEK_SET) == 0 && found;
 }
 
 

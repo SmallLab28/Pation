@@ -18,9 +18,9 @@ static FILE *pt_open_utf8(const char *path, const char *mode) {
         FILE *f = _wfopen(wpath, wmode);
         free(wpath);
         free(wmode);
-        if (f) return f;
+        return f;
     }
-    return fopen(path, mode);
+    return NULL;
 }
 #else
 static FILE *pt_open_utf8(const char *path, const char *mode) {
@@ -62,29 +62,26 @@ long pt_tell (pt_context *ctx, FILE *f){
 
 size_t pt_read (pt_context *ctx, char *buffer, uint64 size, size_t count, FILE *f){
     size_t n = fread(buffer, size, count, f);
-    if (n == 0) {
+    if (ferror(f)) {
         ctx->sys = PT_SYS_IO;
         printf("document.c:  %d", __LINE__);
-        return 0;
     }
     return n;
 }
 
 size_t pt_u_read (pt_context *ctx, unsigned char *buffer, uint64 size, size_t count, FILE *f){
     size_t n = fread(buffer, size, count, f);
-    if (n == 0){
+    if (ferror(f)){
         ctx->sys = PT_SYS_IO;
         printf("document.c: %d\n", __LINE__);
-        return 0;
     }
     return n;
 }
 
 char *pt_gets (pt_context *ctx, char *buffer, size_t count, FILE *f){
     char *n = fgets(buffer, count, f);
-    if (n == NULL){
+    if (n == NULL && ferror(f)){
         ctx->sys = PT_SYS_IO;
-        return NULL;
     }
     return n;
 }
@@ -100,7 +97,11 @@ int pt_close (pt_context *ctx, FILE *f){
 
 void pt_ctx_free_fn(pt_context *ctx){
     if (ctx != NULL) {
-        if (ctx->file != NULL) free(ctx->file);
+        if (ctx->file != NULL) {
+            if (ctx->file->f != NULL) fclose(ctx->file->f);
+            free(ctx->file);
+        }
+        free(ctx->scanner);
         free(ctx);
     }
 }
@@ -154,6 +155,9 @@ pt_context *pt_ctx_create(void){
 
     ctx->scanner->scan_num = scan_number;
     ctx->scanner->scan_key_to_num = scan_key_to_number;
+    ctx->file->f = NULL;
+    ctx->file->file_name = NULL;
+    ctx->file->method = NULL;
     // context
     ctx->file->open = pt_open;
     ctx->file->seek = pt_seek;

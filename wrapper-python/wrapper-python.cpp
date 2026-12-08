@@ -2,6 +2,7 @@
 #include <Python.h>
 #include <iostream>
 #include "pation/context.h"
+#include "pation/file_utils.h"
 #include "pation/state.h"
 #include "pation/document.h"
 #include "pdf/page.h"
@@ -11,24 +12,31 @@
 #include "pdf/writer.h"
 
 static pt_state* pt_load_pdf(pt_context *ctx, const char *filepath) {
+    if (!ctx || !ctx->file || !filepath) return NULL;
     ctx->file->file_name = filepath;
     
     pt_state *st = pt_init_state(ctx);
     if (!st) return NULL; 
 
-    st->doc->check_magic_byte(ctx, st);
-    if (st->xref) {
-        st->xref->find(ctx, st);
-        int e = st->xref->dictionary(ctx, st);
-        if (e == PT_DOC_TABLE) {
-            // XREF dictionary built successfully
+    try {
+        if (!st->doc->check_magic_byte(ctx, st)) {
+            st->free(st);
+            return NULL;
         }
-        else if (e == PT_DOC_STREAM){
-            // XREF dictionary built successfully
+        if (st->xref) {
+            st->xref->find(ctx, st);
+            int e = st->xref->dictionary(ctx, st);
+            if (e == PT_DOC_TABLE || e == PT_DOC_STREAM) {
+                st->xref->trailer(ctx, st);
+                return st;
+            }
         }
-        st->xref->trailer(ctx, st);
-    } 
-    return st; 
+        st->free(st);
+        return NULL;
+    } catch (...) {
+        st->free(st);
+        return NULL;
+    }
 }
 
 static void py_progress_thunk(int current, int total, double percent, void *user_data) {
@@ -66,36 +74,40 @@ static PyObject* pation_compress(PyObject* self, PyObject* args, PyObject* kwarg
     }
 
     pt_context *ctx = pt_ctx_create();
-    pt_state *st = pt_load_pdf(ctx, input_path);
-
-    if (!st) {
-        ctx->free(ctx);
-        PyErr_SetString(PyExc_RuntimeError, "Failed to load PDF state.");
-        return NULL;
+    if (!ctx) {
+        if (pt_copy_file_utf8(input_path, output_path)) Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
     }
-
-    if (st && st->page && (ctx->doc == PT_DOC_TABLE || ctx->doc == PT_DOC_STREAM)) {
-        st->page->page_root(ctx, st);
-    }
-    
+    pt_state *st = NULL;
     int res = -1;
-    if (st && st->writer) {
-        st->writer->target_dpi = target_dpi;
-        st->writer->target_quality = target_quality;
-        st->writer->traditional_xref = (traditional_xref != 0);
-        if (progress_callback && progress_callback != Py_None) {
-            st->writer->progress_cb = py_progress_thunk;
-            st->writer->progress_user_data = progress_callback;
-        } else {
-            st->writer->progress_cb = nullptr;
-            st->writer->progress_user_data = nullptr;
+    try {
+        st = pt_load_pdf(ctx, input_path);
+        if (st) {
+            if (st->page && (ctx->doc == PT_DOC_TABLE || ctx->doc == PT_DOC_STREAM)) {
+                st->page->page_root(ctx, st);
+            }
+            if (st->writer) {
+                st->writer->target_dpi = target_dpi;
+                st->writer->target_quality = target_quality;
+                st->writer->traditional_xref = (traditional_xref != 0);
+                if (progress_callback && progress_callback != Py_None) {
+                    st->writer->progress_cb = py_progress_thunk;
+                    st->writer->progress_user_data = progress_callback;
+                } else {
+                    st->writer->progress_cb = nullptr;
+                    st->writer->progress_user_data = nullptr;
+                }
+                res = st->writer->rewrite(ctx, st, output_path);
+            }
         }
-        res = st->writer->rewrite(ctx, st, output_path);
+    } catch (...) {
+        res = -1;
     }
-    
+
+    if (st) st->free(st);
     ctx->free(ctx);
 
-    if (res == 0) {
+    if (res == 0 || pt_copy_file_utf8(input_path, output_path)) {
         Py_RETURN_TRUE;
     } else {
         Py_RETURN_FALSE;
